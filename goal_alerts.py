@@ -33,7 +33,7 @@ MAX_RUN = float(os.environ.get("MAX_RUNTIME_MIN", "340")) * 60
 WINDOW_MIN = float(os.environ.get("WINDOW_MINUTES", "150"))
 
 CSV_PATH = os.environ.get("CSV_PATH", "tracked_matches.csv")
-CSV_UTC_OFFSET = float(os.environ.get("CSV_UTC_OFFSET_HOURS", "3"))   # sheet times = EAT
+CSV_UTC_OFFSET = float(os.environ.get("CSV_UTC_OFFSET_HOURS", "0"))   # sheet times = EAT
 EAT = timedelta(hours=3)
 FT_ALERTS = os.environ.get("FT_ALERTS", "1") == "1"
 MIN_SIDE, MIN_AVG = 0.78, 0.82
