@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """
-Goal alerts: API-Football -> Telegram. Works on the FREE plan (100 requests/day)
-and automatically polls faster on paid plans.
+Goal alerts: API-Football -> Telegram (free plan friendly, 100 requests/day).
 
-Budget strategy:
-  * The polling interval is purely budget-driven: remaining usable requests are
-    spread evenly across the remaining live match time, recalculated every loop.
-    If matches end early or fewer requests were used, polling speeds up
-    automatically, so the day's allocation is used up by the final whistle.
-  * A small reserve is kept back for full-time lookups.
-  * ONE batched request per check (fixtures?live=all).
-  * Matches that drop out of the live feed but are still in play are re-checked
-    (throttled) so goals are not missed and tracking is not abandoned.
+Changes vs. the previous version
+  * Kickoff time now comes from the API fixture itself (authoritative), not from
+    the sheet. Sheet timezone / date mistakes can no longer shift the polling window.
+  * The start message lists every match with its kickoff (EAT), the current time and
+    warns if the sheet time and the API time disagree.
+  * Every exit path sends a Telegram message, so silence always means "still running".
+  * Telegram errors are logged (wrong chat id, bad HTML, bot not in chat...).
+  * API errors that come back as HTTP 200 + "errors" are surfaced to Telegram (once).
+  * Matches that are past kickoff but missing from the live feed are looked up by id,
+    so a live-feed gap no longer means "no alerts".
+  * Postponed / cancelled matches are reported instead of being shown as 0-0 FT.
+  * Goals already scored when the tracker joins a match late are baselined silently;
+    goals scored after that are alerted (decided per match, not per run).
 """
-import csv, html, io, json, logging, os, re, threading, time, unicodedata
+import csv, html, io, json, logging, os, re, time, unicodedata
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 import requests
@@ -23,35 +26,34 @@ API_KEY = os.environ.get("API_FOOTBALL_KEY", "")
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TG_CHAT = os.environ.get("FOOTBALL_CHAT_ID", "")
 
-# Floor only matters when you have lots of quota (paid plans). There is no ceiling.
 MIN_POLL = float(os.environ.get("MIN_POLL_SECONDS", "20"))
 DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT", "100"))
 RESERVE = int(os.environ.get("RESERVE_REQUESTS", "5"))
 MAX_RUN = float(os.environ.get("MAX_RUNTIME_MIN", "340")) * 60
-# Minutes after kickoff a match window stays open (150 covers extra time;
-# use 190 if you track cup knockouts with penalties).
 WINDOW_MIN = float(os.environ.get("WINDOW_MINUTES", "150"))
 
 CSV_PATH = os.environ.get("CSV_PATH", "tracked_matches.csv")
-# Times in CSV/sheet are read as Kenyan Time (EAT = UTC+3)
-CSV_UTC_OFFSET = float(os.environ.get("CSV_UTC_OFFSET_HOURS", "3"))
+CSV_UTC_OFFSET = float(os.environ.get("CSV_UTC_OFFSET_HOURS", "3"))   # sheet times = EAT
+EAT = timedelta(hours=3)
 FT_ALERTS = os.environ.get("FT_ALERTS", "1") == "1"
 MIN_SIDE, MIN_AVG = 0.78, 0.82
-FINAL = {"FT", "AET", "PEN", "AWD", "WO", "PST", "CANC", "ABD"}
+FINAL = {"FT", "AET", "PEN"}
+VOID = {"AWD", "WO", "PST", "CANC", "ABD"}
 INPLAY = {"1H", "HT", "2H", "ET", "BT", "P", "LIVE", "INT", "SUSP"}
+NOT_STARTED = {"NS", "TBD"}
 
 log = logging.getLogger("goals")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 _used = {"n": 0}
 _remaining = {"v": None}
 _last_ft_check = 0.0
+_warned = set()
 
 
 # ------------------------------------------------------------------ helpers
 def api_get(path, params=None, tries=3):
     for i in range(tries):
         _used["n"] += 1
-        r = None
         try:
             r = requests.get(f"{API_BASE}/{path}", params=params,
                              headers={"x-apisports-key": API_KEY}, timeout=10)
@@ -63,7 +65,10 @@ def api_get(path, params=None, tries=3):
             r.raise_for_status()
             data = r.json()
             if data.get("errors"):
-                raise RuntimeError(f"API error: {data['errors']}")
+                errs = json.dumps(data["errors"])
+                if any(k in errs.lower() for k in ("token", "key", "access", "suspend", "subscription")):
+                    raise PermissionError(f"API error: {errs}")
+                raise RuntimeError(f"API error: {errs}")
             return data
         except (PermissionError, RuntimeError):
             raise
@@ -84,9 +89,22 @@ def tg_send(text):
         r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
                           json={"chat_id": TG_CHAT, "text": text, "parse_mode": "HTML",
                                 "disable_web_page_preview": True}, timeout=10)
-        return r.json().get("result", {}).get("message_id")
+        body = r.json()
+        if not body.get("ok"):
+            log.error("telegram rejected message: %s", r.text[:300])
+            return None
+        return body.get("result", {}).get("message_id")
     except Exception as e:
         log.error("telegram send failed: %s", e)
+
+
+def warn_once(key, text):
+    if key not in _warned:
+        _warned.add(key); tg_send(text)
+
+
+def eat_str(dt):
+    return (dt + EAT).strftime("%H:%M")
 
 
 # ------------------------------------------------------- name normalisation
@@ -142,7 +160,6 @@ DT_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m
 
 
 def read_rows():
-    """Rows from published Google Sheet (SHEET_CSV_URL) or repository CSV file."""
     if SHEET_URL:
         r = requests.get(SHEET_URL, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
         r.raise_for_status()
@@ -192,17 +209,21 @@ def load_tracked(day):
 
 
 def resolve(tracked, day):
+    """Link sheet rows to API fixtures. Kickoff is taken from the API (authoritative)."""
     fx = api_get("fixtures", {"date": day.isoformat()})["response"]
-    matched, missing = {}, []
+    matched, missing, drift = {}, [], []
     for m in tracked:
         f = best_fixture(m["home"], m["away"], fx)
-        if f:
-            matched[f["fixture"]["id"]] = {**m, "league": f["league"]["name"],
-                                           "home": f["teams"]["home"]["name"],
-                                           "away": f["teams"]["away"]["name"]}
-        else:
-            missing.append(f'{m["home"]} v {m["away"]}')
-    return matched, missing
+        if not f:
+            missing.append(f'{m["home"]} v {m["away"]}'); continue
+        api_ko = datetime.fromtimestamp(f["fixture"]["timestamp"], tz=timezone.utc)
+        if abs((api_ko - m["kickoff"]).total_seconds()) > 1800:
+            drift.append(f'{f["teams"]["home"]["name"]} v {f["teams"]["away"]["name"]}: '
+                         f'sheet {eat_str(m["kickoff"])} / feed {eat_str(api_ko)} EAT')
+        matched[f["fixture"]["id"]] = {**m, "kickoff": api_ko, "league": f["league"]["name"],
+                                       "home": f["teams"]["home"]["name"],
+                                       "away": f["teams"]["away"]["name"]}
+    return matched, missing, drift
 
 
 # ------------------------------------------------- budget-aware scheduling
@@ -223,10 +244,6 @@ def active_left(merged, now):
 
 
 def next_interval(merged, now):
-    """Spread the remaining usable requests evenly over the remaining live time.
-    Recalculated every loop, so unused quota speeds up later polling and the
-    day's allocation is used up by the end of the last match."""
-    # Keep requests back for full-time lookups: ~2 per match window
     spare = max(1, budget_left() - RESERVE - 2 * len(merged))
     return max(MIN_POLL, active_left(merged, now) / spare)
 
@@ -255,7 +272,8 @@ def goal_alert(f, info, prev, cur):
     for e in goal_events(f)[-n:]:
         tag = {"Own Goal": " [own goal]", "Penalty": " [pen]"}.get(e.get("detail"), "")
         who = (e.get("player") or {}).get("name") or "?"
-        text += f"\n👤 {(e.get('time') or {}).get('elapsed', '?')}' {html.escape(who)}{tag} ({html.escape((e.get('team') or {}).get('name', ''))})"
+        text += (f"\n👤 {(e.get('time') or {}).get('elapsed', '?')}' {html.escape(who)}{tag} "
+                 f"({html.escape((e.get('team') or {}).get('name', ''))})")
     tg_send(text)
     log.info("GOAL %s %s-%s %s", info["home"], cur[0], cur[1], info["away"])
 
@@ -263,6 +281,10 @@ def goal_alert(f, info, prev, cur):
 def correction_alert(info, prev, cur):
     tg_send(f"🚫 <b>Score corrected</b> (goal disallowed?)\n{html.escape(info['home'])} "
             f"<b>{cur[0]} – {cur[1]}</b> {html.escape(info['away'])} (was {prev[0]} – {prev[1]})")
+
+
+def score_of(f):
+    return (f["goals"]["home"] or 0, f["goals"]["away"] or 0)
 
 
 # ------------------------------------------------------------- handover
@@ -278,13 +300,49 @@ def handover(scores, done, seen):
         headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"},
         json={"ref": os.environ.get("GITHUB_REF_NAME", "main"), "inputs": {"state": state}}, timeout=15)
     log.info("handover -> HTTP %s", r.status_code)
+    if r.status_code >= 300:
+        tg_send(f"❌ Goal tracker handover failed (HTTP {r.status_code}) - alerts will stop.")
+
+
+def handle_status(fid, f, matched, scores, done, seen, miss_strikes, now):
+    """Process a fixture fetched by id (not from the live feed)."""
+    info = matched[fid]
+    st = ((f or {}).get("fixture", {}).get("status", {}) or {}).get("short")
+    if f and st in FINAL:
+        cur = score_of(f); prev = scores.get(fid, (0, 0))
+        if cur[0] > prev[0] or cur[1] > prev[1]:
+            goal_alert(f, info, prev, cur)
+        if FT_ALERTS:
+            tg_send(f"🏁 <b>FT</b> {html.escape(info['home'])} <b>{cur[0]} – {cur[1]}</b> "
+                    f"{html.escape(info['away'])}")
+        scores[fid] = cur; done.add(fid); miss_strikes.pop(fid, None)
+    elif f and st in VOID:
+        tg_send(f"⚠️ {html.escape(info['home'])} v {html.escape(info['away'])}: status {st} "
+                f"(not played / abandoned)")
+        done.add(fid); miss_strikes.pop(fid, None)
+    elif f and st in INPLAY:
+        miss_strikes.pop(fid, None); seen.add(fid)
+        cur = score_of(f)
+        if fid not in scores:
+            scores[fid] = cur if (f["fixture"]["status"].get("elapsed") or 0) > 5 else (0, 0)
+        prev = scores[fid]
+        if cur[0] > prev[0] or cur[1] > prev[1]:
+            goal_alert(f, info, prev, cur)
+        scores[fid] = cur
+    elif f and st in NOT_STARTED and now < info["kickoff"] + timedelta(minutes=WINDOW_MIN):
+        pass                                   # delayed kickoff - keep waiting
+    else:
+        miss_strikes[fid] = miss_strikes.get(fid, 0) + 1
+        if miss_strikes[fid] >= 3:
+            done.add(fid)
 
 
 # -------------------------------------------------------------------- main
 def main():
     global _last_ft_check
     start = time.time()
-    day = datetime.now(timezone.utc).date()
+    run_start = datetime.now(timezone.utc)
+    day = run_start.date()
     if os.environ.get("TRACK_DATE"):
         day = datetime.strptime(os.environ["TRACK_DATE"], "%Y-%m-%d").date()
     state = json.loads(os.environ.get("HANDOVER_STATE") or "{}")
@@ -300,24 +358,30 @@ def main():
             tg_send("⚠️ Goal tracker: could not read any dates in the sheet - check the Date / Time format.")
         return
     try:
-        matched, missing = resolve(tracked, day)
+        matched, missing, drift = resolve(tracked, day)
     except Exception as e:
         tg_send(f"❌ <b>Goal tracker could not start</b>\n{html.escape(str(e))}")
         raise
     done = set(state.get("done", [])); seen = set(state.get("seen", []))
     scores = {int(k): tuple(v) for k, v in state.get("scores", {}).items()}
     if not state:
-        iv = next_interval(windows(matched, done), datetime.now(timezone.utc))
+        iv = next_interval(windows(matched, done), run_start)
+        lines = [f"• {html.escape(m['home'])} v {html.escape(m['away'])} — {eat_str(m['kickoff'])} EAT"
+                 for m in sorted(matched.values(), key=lambda x: x["kickoff"])]
         msg = (f"✅ <b>Goal tracker started</b> — {len(matched)}/{len(tracked)} matches linked "
                f"({_sheet['rows']} sheet rows read).\n"
-               f"API requests left today: {budget_left()} · checking about every {iv/60:.1f} min")
+               f"Now {eat_str(run_start)} EAT · API requests left: {budget_left()} · "
+               f"checking about every {iv/60:.1f} min\n" + "\n".join(lines))
         if missing:
             msg += "\n⚠️ Not found in feed:\n" + "\n".join(html.escape(m) for m in missing)
+        if drift:
+            msg += "\n⚠️ Sheet time differs from feed (feed time is used):\n" + "\n".join(html.escape(d) for d in drift)
         tg_send(msg)
     if not matched:
+        tg_send("⏹ Goal tracker stopping: none of today's sheet matches were found in the feed.")
         return
-    silent = not state
     miss_strikes = {}
+    announced_live = set(seen)
 
     while True:
         t0 = time.time()
@@ -325,84 +389,69 @@ def main():
         pending = {i for i in matched if i not in done}
         merged = windows(matched, done)
 
-        # All games finished
         if not pending or not merged:
-            log.info("All tracked matches finished - stopping."); return
+            log.info("All tracked matches finished - stopping.")
+            tg_send("⏹ Goal tracker finished - all tracked matches are done.")
+            return
 
-        # Approaching GitHub Actions 6hr limit -> trigger clean handover
         if t0 - start > MAX_RUN:
             handover(scores, done, seen); return
 
-        # Between matches: sleep without making requests
         if not any(s <= now <= e for s, e in merged):
             nxt = min((s for s, _ in merged if s > now), default=None)
             if nxt is None:
-                log.info("No more match windows today - stopping."); return
-            # Sleep in chunks up to 60s while waiting for next kickoff
+                tg_send("⏹ Goal tracker stopping: no match windows left today "
+                        f"(unfinished: {len(pending)}).")
+                return
             time.sleep(min(60.0, max(5.0, (nxt - now).total_seconds())))
             continue
 
-        # Budget exhaustion guard
         if budget_left() <= 2:
             tg_send("⛔ Daily API-Football requests used up - no more alerts today.")
             return
 
         try:
-            # 1. Check active live matches (one batched request)
-            live = {f["fixture"]["id"]: f for f in api_get("fixtures", {"live": "all"})["response"]
-                    if f["fixture"]["id"] in matched}
+            # 1. One batched request for everything live
+            feed = api_get("fixtures", {"live": "all"})["response"]
+            live = {f["fixture"]["id"]: f for f in feed if f["fixture"]["id"] in matched}
+            log.info("live feed: %d fixtures, %d tracked", len(feed), len(live))
             for fid, f in live.items():
-                cur = (f["goals"]["home"] or 0, f["goals"]["away"] or 0)
+                cur = score_of(f)
                 seen.add(fid); miss_strikes.pop(fid, None)
                 if fid not in scores:
-                    scores[fid] = cur if silent else (0, 0)
+                    # joined late (already > 5 min played): baseline silently; else count from 0-0
+                    scores[fid] = cur if (f["fixture"]["status"].get("elapsed") or 0) > 5 else (0, 0)
                 prev = scores[fid]
+                if fid not in announced_live:
+                    announced_live.add(fid)
+                    tg_send(f"🔴 Tracking live: {html.escape(matched[fid]['home'])} "
+                            f"<b>{cur[0]} – {cur[1]}</b> {html.escape(matched[fid]['away'])} ⏱ {minute(f)}")
                 if cur[0] > prev[0] or cur[1] > prev[1]:
                     goal_alert(f, matched[fid], prev, cur)
                 elif cur[0] < prev[0] or cur[1] < prev[1]:
                     correction_alert(matched[fid], prev, cur)
                 scores[fid] = cur
-            silent = False
 
-            # 2. Throttled check for matches that dropped out of the live feed.
-            # Looked up at most once every 3 minutes to save quota.
+            # 2. Throttled lookup by id for (a) matches that left the live feed and
+            #    (b) matches past kickoff that never appeared in it.
             gone = [fid for fid in seen - done if fid not in live]
-            if gone and (time.time() - _last_ft_check > 180) and budget_left() > RESERVE:
+            late = [fid for fid in pending if fid not in seen and fid not in live
+                    and now > matched[fid]["kickoff"] + timedelta(minutes=4)]
+            check = gone + late
+            if check and (time.time() - _last_ft_check > 180) and budget_left() > RESERVE:
                 _last_ft_check = time.time()
-                for i in range(0, len(gone), 20):
-                    chunk = gone[i:i + 20]
+                for i in range(0, len(check), 20):
+                    chunk = check[i:i + 20]
                     res = {f["fixture"]["id"]: f for f in
                            api_get("fixtures", {"ids": "-".join(map(str, chunk))})["response"]}
                     for fid in chunk:
-                        f = res.get(fid)
-                        st = ((f or {}).get("fixture", {}).get("status", {}) or {}).get("short")
-                        if f and st in FINAL:
-                            cur = (f["goals"]["home"] or 0, f["goals"]["away"] or 0)
-                            prev = scores.get(fid, (0, 0)); info = matched[fid]
-                            if cur[0] > prev[0] or cur[1] > prev[1]:
-                                goal_alert(f, info, prev, cur)
-                            if FT_ALERTS:
-                                tg_send(f"🏁 <b>FT</b> {html.escape(info['home'])} <b>{cur[0]} – {cur[1]}</b> {html.escape(info['away'])}")
-                            scores[fid] = cur; done.add(fid)
-                            miss_strikes.pop(fid, None)
-                        elif f and st in INPLAY:
-                            # Still being played but missing from the live feed:
-                            # keep tracking and catch any goals.
-                            miss_strikes.pop(fid, None)
-                            cur = (f["goals"]["home"] or 0, f["goals"]["away"] or 0)
-                            prev = scores.get(fid, (0, 0))
-                            if cur[0] > prev[0] or cur[1] > prev[1]:
-                                goal_alert(f, matched[fid], prev, cur)
-                            scores[fid] = cur
-                        else:
-                            miss_strikes[fid] = miss_strikes.get(fid, 0) + 1
-                            if miss_strikes[fid] >= 3:
-                                done.add(fid)
+                        handle_status(fid, res.get(fid), matched, scores, done, seen, miss_strikes, now)
 
         except PermissionError as e:
             tg_send(f"❌ Goal tracker stopped: {html.escape(str(e))}"); raise
         except Exception as e:
             log.error("poll failed: %s", e)
+            warn_once(("poll", str(e)[:80]), f"⚠️ Goal tracker poll error (will keep retrying): {html.escape(str(e)[:200])}")
 
         iv = next_interval(windows(matched, done), datetime.now(timezone.utc))
         log.info("requests left=%s next check in %.0fs", budget_left(), iv)
