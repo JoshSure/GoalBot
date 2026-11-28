@@ -32,3 +32,4 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHEET_CSV_URL: ${{ secrets.SHEET_CSV_URL }}
           HANDOVER_STATE: ${{ github.event.inputs.state }}
+          FOOTBALL_DATA_TOKEN: ${{ secrets.FOOTBALL_DATA_TOKEN }}
