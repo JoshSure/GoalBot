@@ -2,7 +2,7 @@ name: goal-alerts
 
 on:
   schedule:
-    - cron: "0 7 * * *"         # 7:00 UTC = 10:00 Kenyan time, daily; the script waits quietly until just before the first match
+    - cron: "7 6 * * *"         # 6:07 UTC = 09:07 Kenyan time, daily; the script waits quietly until just before the first match
   workflow_dispatch:
     inputs:
       state:
