@@ -34,6 +34,7 @@ CSV_UTC_OFFSET = float(os.environ.get("CSV_UTC_OFFSET_HOURS", "0"))  # your shee
 EAT = timedelta(hours=3)
 FT_ALERTS = os.environ.get("FT_ALERTS", "1") == "1"
 MIN_SIDE, MIN_AVG = 0.78, 0.82
+WORKFLOW_FILE = os.environ.get("WORKFLOW_FILE", "goal-alerts.yml")
 LIVE = {"IN_PLAY", "PAUSED"}
 VOID = {"POSTPONED", "CANCELLED"}
 
@@ -283,12 +284,75 @@ def handover(scores, done, seen, day):
                         "done": sorted(done), "seen": sorted(seen)})
     r = requests.post(
         f"https://api.github.com/repos/{repo}/actions/workflows/"
-        f"{os.environ.get('WORKFLOW_FILE', 'goal-alerts.yml')}/dispatches",
+        f"{WORKFLOW_FILE}/dispatches",
         headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"},
         json={"ref": os.environ.get("GITHUB_REF_NAME", "main"), "inputs": {"state": state}}, timeout=15)
     log.info("handover -> HTTP %s", r.status_code)
     if r.status_code >= 300:
         tg_send(f"❌ Goal tracker handover failed (HTTP {r.status_code}) - alerts will stop.")
+
+
+# ------------------------------------------------- duplicate-run guard
+def another_run_active():
+    """Backup-cron guard. True if an earlier run of this workflow is live, or an
+    earlier scheduled run already completed successfully today (UTC). Fails open:
+    if GitHub can't be asked, we carry on (a duplicate beats a missed match)."""
+    repo, tok = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_TOKEN")
+    try:
+        me = int(os.environ.get("GITHUB_RUN_ID") or 0)
+    except ValueError:
+        me = 0
+    if not (repo and tok and me):
+        return False
+    try:
+        r = requests.get(f"https://api.github.com/repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs",
+                         params={"per_page": 30},
+                         headers={"Authorization": f"Bearer {tok}",
+                                  "Accept": "application/vnd.github+json"}, timeout=15)
+        r.raise_for_status()
+        today = datetime.now(timezone.utc).date().isoformat()
+        for run in r.json().get("workflow_runs", []):
+            if run["id"] >= me:
+                continue                      # only earlier runs outrank this one
+            if run["status"] != "completed":
+                log.info("guard: run %s (%s) is %s - exiting", run["id"], run["event"], run["status"])
+                return True
+            if (run["event"] == "schedule" and run.get("conclusion") == "success"
+                    and run["created_at"][:10] == today):
+                log.info("guard: scheduled run %s already completed today - exiting", run["id"])
+                return True
+    except Exception as e:
+        log.warning("guard check failed (%s) - continuing", e)
+    return False
+
+
+# ------------------------------------------------------------- catch-up
+def catch_up(day, matched, done, scores, seen):
+    """All watch windows are over but matches are still pending (late start, or the
+    feed was slow to say FINISHED). Report final results; return ids still live."""
+    try:
+        feed = {m["id"]: m for m in fetch_day(day) if m["id"] in matched}
+    except Exception as e:
+        tg_send(f"⚠️ Goal tracker catch-up failed: {html.escape(str(e)[:200])}")
+        return set()
+    live, lines = set(), []
+    for fid in sorted((i for i in matched if i not in done), key=lambda i: matched[i]["kickoff"]):
+        info, m = matched[fid], feed.get(fid)
+        home, away = html.escape(info["home"]), html.escape(info["away"])
+        if not m:
+            lines.append(f"• {home} v {away}: not in feed"); done.add(fid); continue
+        st, cur = m.get("status"), score_of(m)
+        if st in LIVE:
+            live.add(fid); continue
+        if st == "FINISHED":
+            lines.append(f"🏁 {home} <b>{cur[0]} – {cur[1]}</b> {away}"); scores[fid] = cur
+        else:
+            lines.append(f"• {home} v {away}: {(st or 'unknown').lower()}")
+        done.add(fid)
+    if lines:
+        tg_send("⏱ <b>Catch-up results</b> - the watch windows had already ended, "
+                "so live goal alerts were missed for:\n" + "\n".join(lines))
+    return live
 
 
 # -------------------------------------------------------------------- main
@@ -303,6 +367,9 @@ def main():
         day = datetime.strptime(state["day"], "%Y-%m-%d").date()
     log.info("run started %s UTC, tracking day %s, handover=%s",
              run_start.strftime("%Y-%m-%d %H:%M"), day, bool(state))
+    if (not state and os.environ.get("GITHUB_EVENT_NAME") == "schedule"
+            and another_run_active()):
+        return
     try:
         tracked = load_tracked(day)
     except Exception as e:
@@ -357,11 +424,13 @@ def main():
 
         if not any(s <= now <= e for s, e in merged):
             nxt = min((s for s, _ in merged if s > now), default=None)
-            if nxt is None:
-                tg_send(f"⏹ Goal tracker stopping: no match windows left today (unfinished: {len(pending)}).")
+            if nxt is not None:
+                time.sleep(min(60.0, max(5.0, (nxt - now).total_seconds())))
+                continue
+            if not catch_up(day, matched, done, scores, seen):
+                log.info("catch-up complete - nothing left to track")
                 return
-            time.sleep(min(60.0, max(5.0, (nxt - now).total_seconds())))
-            continue
+            pending = {i for i in matched if i not in done}   # something is still in play: keep polling
 
         try:
             feed = {m["id"]: m for m in fetch_day(day) if m["id"] in matched}
