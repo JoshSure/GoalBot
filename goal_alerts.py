@@ -274,11 +274,12 @@ def correction_alert(info, prev, cur):
 
 
 # ------------------------------------------------------------- handover
-def handover(scores, done, seen):
+def handover(scores, done, seen, day):
     repo, tok = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_TOKEN")
     if not (repo and tok):
         log.error("no GitHub env - cannot hand over"); return
-    state = json.dumps({"scores": {str(k): v for k, v in scores.items()},
+    state = json.dumps({"day": day.isoformat(),
+                        "scores": {str(k): v for k, v in scores.items()},
                         "done": sorted(done), "seen": sorted(seen)})
     r = requests.post(
         f"https://api.github.com/repos/{repo}/actions/workflows/"
@@ -298,6 +299,10 @@ def main():
     if os.environ.get("TRACK_DATE"):
         day = datetime.strptime(os.environ["TRACK_DATE"], "%Y-%m-%d").date()
     state = json.loads(os.environ.get("HANDOVER_STATE") or "{}")
+    if state.get("day") and not os.environ.get("TRACK_DATE"):
+        day = datetime.strptime(state["day"], "%Y-%m-%d").date()
+    log.info("run started %s UTC, tracking day %s, handover=%s",
+             run_start.strftime("%Y-%m-%d %H:%M"), day, bool(state))
     try:
         tracked = load_tracked(day)
     except Exception as e:
@@ -305,8 +310,14 @@ def main():
         raise
     if not tracked:
         log.info("No tracked matches for %s - nothing to do.", day)
-        if _sheet["skipped"] and _sheet["skipped"] == _sheet["rows"] and not state:
+        if state:
+            tg_send(f"❌ Goal tracker handover run found no matches for {day} - alerts stopped.")
+        elif _sheet["skipped"] and _sheet["skipped"] == _sheet["rows"]:
             tg_send("⚠️ Goal tracker: could not read any dates in the sheet - check the Date / Time format.")
+        else:
+            tg_send(f"ℹ️ Goal tracker: no sheet matches dated {day} (UTC). "
+                    f"{_sheet['rows']} rows read, {_sheet['skipped']} unreadable dates. "
+                    f"Run started {run_start.strftime('%H:%M')} UTC.")
         return
     try:
         matched, missing, drift = resolve(tracked, fetch_day(day))
@@ -342,7 +353,7 @@ def main():
             tg_send("⏹ Goal tracker finished - all tracked matches are done.")
             return
         if t0 - start > MAX_RUN:
-            handover(scores, done, seen); return
+            handover(scores, done, seen, day); return
 
         if not any(s <= now <= e for s, e in merged):
             nxt = min((s for s, _ in merged if s > now), default=None)
