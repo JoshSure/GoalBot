@@ -65,17 +65,41 @@ def api_get(path, params=None, tries=3):
     raise RuntimeError("rate limited (429) after retries")
 
 
-def tg_send(text):
-    try:
-        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                          json={"chat_id": TG_CHAT, "text": text, "parse_mode": "HTML",
-                                "disable_web_page_preview": True}, timeout=10)
-        body = r.json()
-        if not body.get("ok"):
-            log.error("telegram rejected message: %s", r.text[:300]); return None
-        return body.get("result", {}).get("message_id")
-    except Exception as e:
-        log.error("telegram send failed: %s", e)
+_last_tg = 0.0
+TG_MIN_GAP = 1.1          # Telegram allows ~1 message/second per chat
+
+
+def tg_send(text, tries=5):
+    """Send to Telegram, spaced out and retried: waits out 429 'retry_after', retries 5xx/network errors."""
+    global _last_tg
+    for i in range(tries):
+        gap = TG_MIN_GAP - (time.time() - _last_tg)
+        if gap > 0:
+            time.sleep(gap)
+        try:
+            r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                              json={"chat_id": TG_CHAT, "text": text, "parse_mode": "HTML",
+                                    "disable_web_page_preview": True}, timeout=10)
+            _last_tg = time.time()
+            try:
+                body = r.json()
+            except ValueError:
+                body = {}
+            if body.get("ok"):
+                return body.get("result", {}).get("message_id")
+            if r.status_code == 429:
+                wait = (body.get("parameters") or {}).get("retry_after", 5)
+                log.warning("telegram rate limited, waiting %ss (try %d/%d)", wait, i + 1, tries)
+                time.sleep(min(float(wait), 60) + 0.5); continue
+            if r.status_code >= 500:
+                log.warning("telegram %s, retrying", r.status_code); time.sleep(2 * (i + 1)); continue
+            log.error("telegram rejected message: %s", r.text[:300]); return None   # 4xx: retrying won't help
+        except Exception as e:
+            _last_tg = time.time()
+            log.warning("telegram send failed (%s), try %d/%d", e, i + 1, tries)
+            time.sleep(2 * (i + 1))
+    log.error("telegram gave up after %d tries", tries)
+    return None
 
 
 def warn_once(key, text):
