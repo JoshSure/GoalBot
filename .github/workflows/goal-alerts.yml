@@ -2,7 +2,8 @@ name: goal-alerts
 
 on:
   schedule:
-    - cron: "7 6 * * *"         # 6:07 UTC = 09:07 Kenyan time, daily; the script waits quietly until just before the first match
+    - cron: "7 6 * * *"         # 06:07 UTC = 09:07 EAT, primary start
+    - cron: "7 7 * * *"         # 07:07 UTC = 10:07 EAT, backup in case GitHub drops/delays the primary
   workflow_dispatch:
     inputs:
       state:
@@ -12,7 +13,7 @@ on:
 
 permissions:
   contents: read
-  actions: write                 # lets a run start its own successor before the 6h cap
+  actions: write                 # start the successor run + read run list for the duplicate guard
 
 jobs:
   track:
@@ -33,3 +34,4 @@ jobs:
           SHEET_CSV_URL: ${{ secrets.SHEET_CSV_URL }}
           HANDOVER_STATE: ${{ github.event.inputs.state }}
           FOOTBALL_DATA_TOKEN: ${{ secrets.FOOTBALL_DATA_TOKEN }}
+          # CSV_UTC_OFFSET_HOURS: "3"   # uncomment if your sheet times are Nairobi time, not UTC
