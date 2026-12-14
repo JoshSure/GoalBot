@@ -318,8 +318,8 @@ def handover(scores, done, seen, day):
 
 # ------------------------------------------------- duplicate-run guard
 def another_run_active():
-    """Backup-cron guard. True if an earlier run of this workflow is live, or an
-    earlier scheduled run already completed successfully today (UTC). Fails open:
+    """Start-of-day guard. True if an earlier run of this workflow is live, or an
+    earlier cron/external start already completed successfully today (UTC). Fails open:
     if GitHub can't be asked, we carry on (a duplicate beats a missed match)."""
     repo, tok = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_TOKEN")
     try:
@@ -341,9 +341,13 @@ def another_run_active():
             if run["status"] != "completed":
                 log.info("guard: run %s (%s) is %s - exiting", run["id"], run["event"], run["status"])
                 return True
-            if (run["event"] == "schedule" and run.get("conclusion") == "success"
+            # a finished start-of-day run (cron or external trigger) today; handover
+            # successors are named "handover" by the workflow's run-name and never count
+            if (run["event"] in ("schedule", "workflow_dispatch")
+                    and run.get("display_title") != "handover"
+                    and run.get("conclusion") == "success"
                     and run["created_at"][:10] == today):
-                log.info("guard: scheduled run %s already completed today - exiting", run["id"])
+                log.info("guard: run %s (%s) already completed today - exiting", run["id"], run["event"])
                 return True
     except Exception as e:
         log.warning("guard check failed (%s) - continuing", e)
@@ -391,9 +395,11 @@ def main():
         day = datetime.strptime(state["day"], "%Y-%m-%d").date()
     log.info("run started %s UTC, tracking day %s, handover=%s",
              run_start.strftime("%Y-%m-%d %H:%M"), day, bool(state))
-    if (not state and os.environ.get("GITHUB_EVENT_NAME") == "schedule"
-            and another_run_active()):
-        return
+    if not state and os.environ.get("GITHUB_EVENT_NAME") in ("schedule", "workflow_dispatch"):
+        if os.environ.get("FORCE_RUN", "").lower() == "true":
+            log.info("guard skipped: FORCE_RUN=true")
+        elif another_run_active():
+            return
     try:
         tracked = load_tracked(day)
     except Exception as e:
