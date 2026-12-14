@@ -1,5 +1,8 @@
 name: goal-alerts
 
+# Names handover successors "handover" so the duplicate guard can tell them apart from day-start runs
+run-name: ${{ github.event.inputs.state != '' && 'handover' || 'goal-alerts' }}
+
 on:
   schedule:
     - cron: "7 6 * * *"         # 06:07 UTC = 09:07 EAT, primary start
@@ -8,6 +11,10 @@ on:
     inputs:
       state:
         description: "Internal hand-over state (leave empty when starting manually)"
+        required: false
+        default: ""
+      force:
+        description: "Set to true to start even if another run is already tracking today"
         required: false
         default: ""
 
@@ -33,5 +40,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHEET_CSV_URL: ${{ secrets.SHEET_CSV_URL }}
           HANDOVER_STATE: ${{ github.event.inputs.state }}
+          FORCE_RUN: ${{ github.event.inputs.force }}
           FOOTBALL_DATA_TOKEN: ${{ secrets.FOOTBALL_DATA_TOKEN }}
           # CSV_UTC_OFFSET_HOURS: "3"   # uncomment if your sheet times are Nairobi time, not UTC
